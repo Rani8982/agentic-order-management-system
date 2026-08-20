@@ -1,0 +1,201 @@
+// SmartCart — Prisma schema
+// Money is stored as DECIMAL(10,2), never a float. All arithmetic happens
+// server-side with Prisma.Decimal; values are converted to numbers only at
+// the JSON boundary (see src/lib/serialize.ts).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────── Enums ───────────────────────────────
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+/// Order lifecycle. Legal transitions are enforced in
+/// src/modules/orders/orderStatus.ts — not by the database.
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+/// Where an order came from — lets the dashboard show what the agent did.
+enum OrderChannel {
+  WEB
+  AGENT
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  TOOL
+}
+
+enum StockMovementReason {
+  ORDER_PLACED
+  ORDER_CANCELLED
+  RESTOCK
+  MANUAL_ADJUSTMENT
+}
+
+// ─────────────────────────────── Models ──────────────────────────────
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  role         Role     @default(CUSTOMER)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  orders        Order[]
+  conversations Conversation[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model Product {
+  id          String   @id @default(uuid())
+  sku         String   @unique
+  name        String
+  description String   @default("")
+  category    String
+  price       Decimal  @db.Decimal(10, 2)
+  stock       Int      @default(0)
+  imageUrl    String   @default("")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  orderItems      OrderItem[]
+  stockMovements  StockMovement[]
+
+  @@index([category])
+  @@index([isActive])
+  // Supports the low-stock dashboard query (stock <= threshold).
+  @@index([stock])
+  @@map("products")
+}
+
+model Order {
+  id              String       @id @default(uuid())
+  orderNumber     String       @unique
+  userId          String
+  status          OrderStatus  @default(PENDING)
+  channel         OrderChannel @default(WEB)
+  totalAmount     Decimal      @db.Decimal(10, 2)
+  shippingAddress String       @default("")
+  notes           String       @default("")
+  cancelledAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  user           User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items          OrderItem[]
+  statusHistory  OrderStatusEvent[]
+  stockMovements StockMovement[]
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id        String  @id @default(uuid())
+  orderId   String
+  productId String
+  quantity  Int
+  /// Price snapshot at purchase time — products may be repriced later.
+  unitPrice Decimal @db.Decimal(10, 2)
+  lineTotal Decimal @db.Decimal(10, 2)
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, productId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+/// Append-only audit trail of every status change.
+model OrderStatusEvent {
+  id         String       @id @default(uuid())
+  orderId    String
+  fromStatus OrderStatus?
+  toStatus   OrderStatus
+  note       String       @default("")
+  createdAt  DateTime     @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+  @@map("order_status_events")
+}
+
+/// Append-only ledger of stock changes, so current stock is always explainable.
+model StockMovement {
+  id        String              @id @default(uuid())
+  productId String
+  orderId   String?
+  /// Negative for deductions, positive for restocks.
+  delta     Int
+  reason    StockMovementReason
+  note      String              @default("")
+  createdAt DateTime            @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  order   Order?  @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
+  @@map("stock_movements")
+}
+
+// ───────────────────────── Agent conversations ───────────────────────
+
+model Conversation {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String   @default("New conversation")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages AgentMessage[]
+
+  @@index([userId, updatedAt])
+  @@map("conversations")
+}
+
+/// One turn in an agent conversation. Tool calls and tool results are kept
+/// as JSON so a transcript can be replayed to the model verbatim.
+model AgentMessage {
+  id             String      @id @default(uuid())
+  conversationId String
+  role           MessageRole
+  content        String      @default("")
+  /// Assistant turns: the tool_use blocks the model emitted.
+  toolCalls      Json?
+  /// TOOL turns: which tool ran, and its result payload.
+  toolName       String?
+  toolResult     Json?
+  isError        Boolean     @default(false)
+  createdAt      DateTime    @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("agent_messages")
+}

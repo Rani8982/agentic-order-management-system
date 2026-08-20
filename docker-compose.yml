@@ -1,0 +1,80 @@
+# SmartCart — local development stack.
+#   docker compose up --build
+#   Frontend  http://localhost:5173
+#   API       http://localhost:4000
+#   Postgres  localhost:5432  (smartcart / smartcart)
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: smartcart-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: smartcart
+      POSTGRES_PASSWORD: smartcart
+      POSTGRES_DB: smartcart
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U smartcart -d smartcart']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: dev
+    container_name: smartcart-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      DATABASE_URL: postgresql://smartcart:smartcart@db:5432/smartcart?schema=public
+      CORS_ORIGIN: http://localhost:5173
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-in-production-please}
+      JWT_EXPIRES_IN: 7d
+      # Defaults to the offline mock agent so the stack runs with no API key.
+      AGENT_PROVIDER: ${AGENT_PROVIDER:-mock}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-5}
+      LOW_STOCK_THRESHOLD: 10
+    ports:
+      - '4000:4000'
+    volumes:
+      # Bind-mount source for hot reload; keep container node_modules intact.
+      - ./backend/src:/app/backend/src
+      - ./backend/prisma:/app/backend/prisma
+      - ./backend/tests:/app/backend/tests
+    # Apply migrations and load demo data (idempotent) before booting the API.
+    command: >
+      sh -c "npx prisma migrate deploy --schema backend/prisma/schema.prisma &&
+             npm run db:seed &&
+             npm run dev --workspace backend"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      target: dev
+    container_name: smartcart-web
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_BASE_URL: http://localhost:4000
+    ports:
+      - '5173:5173'
+    volumes:
+      - ./frontend/src:/app/frontend/src
+      - ./frontend/index.html:/app/frontend/index.html
+      - ./frontend/public:/app/frontend/public
+
+volumes:
+  postgres-data:
